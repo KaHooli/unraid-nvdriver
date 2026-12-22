@@ -1,30 +1,24 @@
 #!/bin/bash
 # build-driver.sh KERNEL VERSION OUTDIR
-# Runs inside ghcr.io/ich777/unraid_kernel, the toolchain Unraid modules are built with.
-# KERNEL is `uname -r` of the target, for example 6.18.64-Unraid.
+# Runs inside ghcr.io/ich777/unraid_kernel, the toolchain Unraid modules are built with, on the
+# files fetch-driver.sh put in /work. KERNEL is `uname -r` of the target, e.g. 6.18.64-Unraid.
 set -euo pipefail
 kernel=$1 version=$2 out=$3
-[[ $kernel =~ ^[0-9.]+-Unraid$ && $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad arguments" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
-work=${WORK:-/work}; mkdir -p "$work/linux" "$out"
+work=${WORK:-/work}
+export PATH=$work/rustup/current/bin:$PATH
 
-echo "== kernel tree"
-curl -fsSL --retry 3 "https://github.com/ich777/unraid_kernel/releases/download/$kernel/linux-$kernel.tar.xz" | tar -xJ -C "$work/linux"
+missing=
+for t in gcc ld make python3 rustc modinfo strip objcopy nm tar xz; do command -v "$t" >/dev/null || missing+=" $t"; done
+[ -z "$missing" ] || { echo "missing in the builder image:$missing" >&2; exit 1; }
+rustc --version
+
 [ "$(cat "$work/linux/include/config/kernel.release")" = "$kernel" ]
 want=$(sed -n 's/^CONFIG_CC_VERSION_TEXT="\(.*\)"$/\1/p' "$work/linux/.config")
 have=$(gcc --version | head -n1)
 [ "$want" = "$have" ] || { echo "compiler mismatch: kernel used '$want', this image has '$have'" >&2; exit 1; }
-
-echo "== nvdriver v$version"
-git clone -q --depth 1 --branch "v$version" https://github.com/nvdriver/nvdriver "$work/nvdriver"
+commit=$(cat "$work/commit")
 cd "$work/nvdriver"
-commit=$(git rev-parse HEAD)
-channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
-curl -fsSL --retry 3 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o "$work/rustup-init"
-curl -fsSL --retry 3 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init.sha256 | awk -v f="$work/rustup-init" '{print $1"  "f}' | sha256sum -c -
-chmod +x "$work/rustup-init"
-"$work/rustup-init" -y -q --profile minimal --default-toolchain "$channel" --component rustfmt,clippy --target x86_64-unknown-none
-export PATH=$HOME/.cargo/bin:$PATH
 
 # Upstream's own module checks run as part of this target and fail the build.
 make modules KERNEL_UNAME="$kernel" KERNEL_SOURCES="$work/linux" KERNEL_OUTPUT="$work/linux"

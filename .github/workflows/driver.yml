@@ -40,7 +40,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           mkdir -p "out/${{ matrix.kernel }}"
-          docker run --rm --entrypoint /bin/bash -v "$PWD/ci:/ci:ro" -v "$PWD/out/${{ matrix.kernel }}:/out" "$IMAGE" \
+          ci/fetch-driver.sh "${{ matrix.kernel }}" "${{ matrix.version }}" "$RUNNER_TEMP/work"
+          docker run --rm --network none --entrypoint /bin/bash -v "$RUNNER_TEMP/work:/work" -v "$PWD/ci:/ci:ro" -v "$PWD/out/${{ matrix.kernel }}:/out" "$IMAGE" \
             /ci/build-driver.sh "${{ matrix.kernel }}" "${{ matrix.version }}" /out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
