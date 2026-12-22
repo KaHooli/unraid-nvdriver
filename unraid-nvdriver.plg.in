@@ -1,0 +1,50 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+  <!ENTITY name    "unraid-nvdriver">
+  <!ENTITY version "@VERSION@">
+  <!ENTITY repo    "@REPO@">
+  <!ENTITY base    "https://github.com/&repo;/releases/download/plugin">
+  <!ENTITY plugdir "/boot/config/plugins/&name;">
+  <!ENTITY pkg     "&name;-&version;-noarch-1.txz">
+]>
+<!-- The name sorts after nvidia-driver.plg on purpose: Unraid installs plugins in
+     alphabetical order at boot, and this one needs that plugin's userspace. -->
+<PLUGIN name="&name;" author="@AUTHOR@" version="&version;" launch="Settings/&name;" pluginURL="&base;/&name;.plg" min="7.4.0" support="https://github.com/&repo;/issues" icon="microchip">
+
+<CHANGES>
+###&version;
+- See https://github.com/&repo;/commits
+</CHANGES>
+
+<FILE Run="/bin/bash">
+<INLINE>
+if [ ! -e /boot/config/plugins/nvidia-driver.plg ]; then
+  echo "NOTE: install the Nvidia Driver plugin as well. It supplies nvidia-smi, CUDA and the container runtime."
+fi
+find &plugdir; -maxdepth 1 -name '&name;-*.txz' ! -name '&pkg;' -delete 2>/dev/null
+exit 0
+</INLINE>
+</FILE>
+
+<FILE Name="&plugdir;/&pkg;" Run="upgradepkg --install-new --reinstall">
+<URL>&base;/&pkg;</URL>
+<SHA256>@SHA256@</SHA256>
+</FILE>
+
+<FILE Run="/bin/bash">
+<INLINE>
+/usr/local/emhttp/plugins/&name;/scripts/nvdriverctl boot
+exit 0
+</INLINE>
+</FILE>
+
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+/usr/local/emhttp/plugins/&name;/scripts/nvdriverctl remove
+removepkg &name; >/dev/null 2>&amp;1
+echo "nvdriver removed. If it was in use and could not be unloaded, reboot to return to the stock driver."
+exit 0
+</INLINE>
+</FILE>
+
+</PLUGIN>

@@ -1,0 +1,32 @@
+name: Plugin
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck -S warning ci/*.sh tests/*.sh src/usr/local/emhttp/plugins/unraid-nvdriver/scripts/{nvdriverctl,apply_settings}
+      - run: tests/run.sh
+  release:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency: plugin-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ci/build-plugin.sh "$GITHUB_REPOSITORY" "$(date -u +%Y.%m.%d.%H%M)" dist
+          gh release view plugin >/dev/null 2>&1 ||
+            gh release create plugin --latest=true --title "Unraid plugin" --notes "Install from unraid-nvdriver.plg"
+          gh release upload plugin dist/*.txz --clobber
+          gh release upload plugin dist/unraid-nvdriver.plg --clobber

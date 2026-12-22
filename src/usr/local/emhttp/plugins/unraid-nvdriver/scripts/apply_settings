@@ -1,0 +1,3 @@
+#!/bin/bash
+# Called by the webGUI after the settings form is saved.
+exec /usr/local/emhttp/plugins/unraid-nvdriver/scripts/nvdriverctl settings 2>&1

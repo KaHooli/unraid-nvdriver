@@ -1,0 +1,22 @@
+#!/usr/bin/php -q
+<?php
+// Runs one whitelisted nvdriverctl action and streams it to the webGUI task window.
+$docroot = '/usr/local/emhttp';
+require_once "$docroot/webGui/include/publish.php";
+
+$action = $argv[1] ?? '';
+$nchan  = end($argv) === 'nchan';
+$out = function ($text) use ($nchan) {
+  if ($nchan) publish('plugins', $text, 1, false); else echo $text;
+};
+$rc = 2;
+if (in_array($action, ['check', 'setup', 'start', 'stop'], true)) {
+  $run = popen("$docroot/plugins/unraid-nvdriver/scripts/nvdriverctl $action 2>&1", 'r');
+  while (($line = fgets($run)) !== false) $out(htmlspecialchars($line));
+  $rc = pclose($run);
+} else {
+  $out("Unknown action\n");
+}
+$out($rc === 0 ? "\nFinished.\n" : "\nThis did not succeed. See the messages above.\n");
+if ($nchan) publish('plugins', '_DONE_', 1, false);
+exit($rc === 0 ? 0 : 1);

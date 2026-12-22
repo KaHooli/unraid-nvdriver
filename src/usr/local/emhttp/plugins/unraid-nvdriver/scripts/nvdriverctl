@@ -1,0 +1,486 @@
+#!/bin/bash
+# nvdriverctl - installs, switches and updates nvdriver (nvidia_rs.ko) on Unraid.
+#
+# The stock "Nvidia Driver" plugin stays installed: it supplies NVIDIA's userspace
+# (nvidia-smi, libcuda, container runtime) and is what we fall back to.
+#
+# NVDRIVER_ROOT lets the tests run against a fake tree. This runs as root, so every
+# removal guards its path with ${var:?}.
+set -uo pipefail
+set -f   # never glob config values such as pci_target=*
+
+NAME=unraid-nvdriver
+ROOT=${NVDRIVER_ROOT:-}
+FLASH=$ROOT/boot/config/plugins/$NAME
+CFG=$FLASH/$NAME.cfg
+CRONFILE=$FLASH/$NAME.cron
+PKGS=$FLASH/packages
+FWSTORE=$FLASH/firmware
+PENDING=$FLASH/boot-pending
+FLASH_BLOCK=$ROOT/boot/config/modprobe.d/$NAME.conf
+BLOCK=$ROOT/etc/modprobe.d/$NAME.conf
+UDEV=$ROOT/etc/udev/rules.d/70-$NAME.rules
+RUN=$ROOT/var/run
+RELEASE=$RUN/$NAME.release     # present: the stock nvidia module may load
+LOADED=$RUN/$NAME.loaded       # version of the nvdriver module now in the kernel
+EMHTTP=$ROOT/usr/local/emhttp/plugins/$NAME
+SHARE=$ROOT/usr/local/share/nvdriver
+DEV=$ROOT/dev
+FW_VERSION=580.178.04          # firmware release nvdriver is built around
+KREL=$(uname -r)
+MODDIR=$ROOT/lib/modules/$KREL/updates/nvdriver
+SETTLE=${NVDRIVER_SETTLE:-300} # seconds a boot must survive to count as good
+NOTIFY=$ROOT/usr/local/emhttp/webGui/scripts/notify
+BASEURL=${NVDRIVER_BASEURL:-https://github.com/$(cat "$EMHTTP/repo" 2>/dev/null)/releases/download}
+
+say() { echo "$*"; logger -t "$NAME" -- "$*" 2>/dev/null || true; }
+err() { say "ERROR: $*" >&2; }
+alert() { # importance text
+  [ -x "$NOTIFY" ] && "$NOTIFY" -e nvdriver -s nvdriver -d "$2" -i "$1" -l "/Settings/$NAME" >/dev/null 2>&1
+  return 0
+}
+
+# --- configuration -----------------------------------------------------------
+# The .cfg is written by the webGUI. It is parsed, never sourced.
+cfg() { # key default
+  local v
+  v=$(sed -n "s/^$1=\"\(.*\)\"\$/\1/p" "$CFG" 2>/dev/null | tail -n1)
+  printf '%s' "${v:-$2}"
+}
+set_cfg() { # key value
+  mkdir -p "$FLASH"
+  touch "$CFG"
+  { grep -v "^$1=" "$CFG"; echo "$1=\"$2\""; } > "$CFG.new"
+  mv -f "$CFG.new" "$CFG"
+}
+valid_version() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+valid_modargs() {
+  local re='^([a-z0-9_]+=[A-Za-z0-9_.:,*=-]+( +|$))*$'
+  [[ $1 =~ $re ]]
+}
+
+# --- facts -------------------------------------------------------------------
+has_mod() { grep -q "^$1 " "$ROOT/proc/modules" 2>/dev/null; }
+active() {
+  if has_mod nvidia_rs; then echo nvdriver
+  elif has_mod nvidia; then echo stock
+  else echo none; fi
+}
+installed_version() { cat "$SHARE/VERSION" 2>/dev/null; }
+userspace_version() {
+  local t re='\.so\.([0-9]+(\.[0-9]+)+)$'
+  t=$(readlink -f "$ROOT/usr/lib64/libnvidia-ml.so.1" 2>/dev/null)
+  [[ $t =~ $re ]] && echo "${BASH_REMATCH[1]}"
+  return 0
+}
+userspace_ok() { case "$(userspace_version)" in 580.*|615.*|620.*|621.*) return 0;; esac; return 1; }
+
+gpus() { # "bdf device-id driver" for each NVIDIA display function
+  local d drv
+  set +f
+  for d in "$ROOT"/sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ] || continue
+    case "$(cat "$d/class" 2>/dev/null)" in 0x0300*|0x0302*) ;; *) continue;; esac
+    drv=none
+    [ -L "$d/driver" ] && drv=$(basename "$(readlink "$d/driver")")
+    echo "${d##*/} $(cat "$d/device") $drv"
+  done
+  set -f
+}
+# Firmware a card needs, by PCI device id: Maxwell, Pascal and Volta use packed
+# pre-GSP images; Turing (0x1e00) and later use NVIDIA's gsp_*.bin.
+fw_needed() {
+  local id
+  while read -r _ id _; do
+    if [ $((id)) -lt $((0x1e00)) ]; then echo pregsp; else echo gsp; fi
+  done < <(gpus) | sort -u
+}
+fw_present() {
+  local k
+  for k in $(fw_needed); do
+    case $k in
+      pregsp) [ -s "$FWSTORE/nvidia-rs/$FW_VERSION/gp10x.fw" ] || return 1;;
+      gsp)    [ -s "$FWSTORE/nvidia/$FW_VERSION/gsp_ga10x.bin" ] || return 1;;
+    esac
+  done
+}
+
+# Processes holding an NVIDIA node open. Finding them first means we never tear
+# down half of a working setup.
+gpu_users() {
+  local p
+  set +f
+  find "$ROOT"/proc/[0-9]*/fd -lname '/dev/nvidia*' -printf '%h\n' 2>/dev/null | sort -u |
+    while read -r p; do p=${p%/fd}; echo "${p##*/} $(cat "$p/comm" 2>/dev/null)"; done
+  set -f
+}
+wait_idle() {
+  local u=""
+  for _ in 1 2 3 4 5; do   # monitors poll nvidia-smi briefly; let them finish
+    u=$(gpu_users)
+    [ -z "$u" ] && return 0
+    sleep "${NVDRIVER_POLL:-2}"
+  done
+  err "the GPU is in use. Stop these processes (or the containers they belong to) and try again:"
+  while read -r l; do echo "  PID $l"; done <<<"$u"
+  return 1
+}
+
+# --- package download --------------------------------------------------------
+fetch() { curl -fsSL --proto '=https,file' --connect-timeout 10 --retry 3 -o "$2" "$1"; }
+
+available() { # prints "version filename sha256" of the wanted build for this kernel
+  local want list v f s found=""
+  want=$(cfg VERSION latest)
+  list=$(fetch "$BASEURL/$KREL/packages.txt" -) || return 1
+  while read -r v f s; do
+    valid_version "$v" && [[ $f =~ ^nvdriver-[A-Za-z0-9._-]+\.txz$ && $s =~ ^[0-9a-f]{64}$ ]] || continue
+    if [ "$want" != latest ] && [ "$want" != "$v" ]; then continue; fi
+    found+="$v $f $s"$'\n'
+  done <<<"$list"
+  [ -n "$found" ] || return 1
+  printf '%s' "$found" | sort -V | tail -n1
+}
+staged() { # newest package on the flash for this kernel, or the pinned one
+  local want f
+  want=$(cfg VERSION latest)
+  set +f
+  for f in "$PKGS/$KREL"/nvdriver-*.txz; do
+    [ -s "$f" ] && [ -s "$f.sha256" ] || continue
+    if [ "$want" != latest ] && [[ ${f##*/} != nvdriver-"$want"-* ]]; then continue; fi
+    echo "$f"
+  done | sort -V | tail -n1
+  set -f
+}
+pkg_version() { local b=${1##*/}; b=${b#nvdriver-}; echo "${b%%-*}"; }
+sum() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+verify() { [ "$(sum "$1")" = "$(cat "$1.sha256" 2>/dev/null)" ]; }
+
+download() {
+  local line v f s dst old
+  if ! line=$(available); then
+    err "no nvdriver package ($(cfg VERSION latest)) is published for kernel $KREL, or GitHub is unreachable"
+    return 1
+  fi
+  read -r v f s <<<"$line"
+  dst=$PKGS/$KREL/$f
+  if [ -s "$dst" ] && [ "$(cat "$dst.sha256" 2>/dev/null)" = "$s" ] && verify "$dst"; then
+    say "nvdriver $v for $KREL is already downloaded."
+    return 0
+  fi
+  mkdir -p "$PKGS/$KREL"
+  say "Downloading nvdriver $v for $KREL ..."
+  if ! fetch "$BASEURL/$KREL/$f" "$dst.part"; then
+    rm -f "${dst:?}.part"; err "download failed"; return 1
+  fi
+  if [ "$(sum "$dst.part")" != "$s" ]; then
+    rm -f "${dst:?}.part"; err "checksum mismatch, download discarded"; return 1
+  fi
+  mv -f "$dst.part" "$dst" && echo "$s" > "$dst.sha256" || { err "could not write to the flash drive"; return 1; }
+  # keep this build (it may be an older, pinned one) and the newest other one
+  find "$PKGS/$KREL" -maxdepth 1 -name 'nvdriver-*.txz' ! -name "$f" | sort -V | head -n -1 |
+    while read -r old; do rm -f "${old:?}" "${old:?}.sha256"; done
+  sync
+  say "nvdriver $v downloaded and verified."
+}
+
+install_pkg() {
+  local p
+  p=$(staged)
+  [ -n "$p" ] || { err "no nvdriver package for kernel $KREL has been downloaded"; return 1; }
+  verify "$p" || { err "${p##*/} on the flash drive is corrupt; download it again"; rm -f "${p:?}" "${p:?}.sha256"; return 1; }
+  if [ "$(installed_version)" != "$(pkg_version "$p")" ] || [ ! -e "$MODDIR/nvidia_rs.ko" ]; then
+    say "Installing ${p##*/}"
+    upgradepkg --install-new --reinstall "$p" >/dev/null || { err "package installation failed"; return 1; }
+  fi
+  [ -e "$MODDIR/nvidia_rs.ko" ] || { err "the package has no module for $KREL"; return 1; }
+  depmod -a
+}
+
+# --- firmware ----------------------------------------------------------------
+# NVIDIA's signed firmware is not redistributed by this project. It is taken, on this
+# server, from NVIDIA's own installer, using nvdriver's own unmodified tools.
+extract_pregsp() { # workdir
+  local tool=extract_gv100_firmware.py
+  mkdir -p "$1/out"
+  say "Extracting pre-GSP firmware ..."
+  if command -v python3 >/dev/null; then
+    python3 -I "$SHARE/tools/$tool" --family all --rm-object "$1/nv-kernel.o_binary" \
+      --out "$1/out/gv100.fw" --manifest "$1/out/manifest.json" || return 1
+  elif docker info >/dev/null 2>&1; then
+    docker run --rm --network none -v "$SHARE/tools:/t/tools:ro" -v "$1:/w" python:3-alpine \
+      python3 -I "/t/tools/$tool" --family all --rm-object /w/nv-kernel.o_binary \
+      --out /w/out/gv100.fw --manifest /w/out/manifest.json || return 1
+  else
+    err "extracting firmware needs Python. Start the Docker service (a throwaway python container is used) and retry"
+    return 1
+  fi
+  [ -s "$1/out/gp10x.fw" ] || return 1
+  mkdir -p "$FWSTORE/nvidia-rs/$FW_VERSION"
+  find "$1/out" -name '*.fw' -exec cp -f {} "$FWSTORE/nvidia-rs/$FW_VERSION/" \;
+}
+extract_gsp() { # workdir
+  local run=$1/NVIDIA-Linux-x86_64-$FW_VERSION.run skip
+  say "Extracting GSP firmware ..."
+  skip=$(head -n 40 "$run" | sed -n 's/^skip=\([0-9][0-9]*\)$/\1/p' | head -n1)
+  [ -n "$skip" ] || return 1
+  mkdir -p "$1/gsp" "$FWSTORE/nvidia/$FW_VERSION"
+  tail -n +"$skip" "$run" | zstd -dc | tar -x -C "$1/gsp" --no-same-owner --wildcards '*firmware/gsp_*.bin' || return 1
+  find "$1/gsp" -name 'gsp_*.bin' -exec cp -f {} "$FWSTORE/nvidia/$FW_VERSION/" \;
+}
+firmware() {
+  local kinds work k rc=0
+  kinds=$(fw_needed)
+  [ -n "$kinds" ] || { err "no NVIDIA GPU found"; return 1; }
+  if fw_present; then say "Firmware is already prepared."; return 0; fi
+  [ -d "$SHARE/tools" ] || { err "install the nvdriver package first"; return 1; }
+  command -v zstd >/dev/null || { err "zstd is missing on this system"; return 1; }
+  work=$(mktemp -d "$ROOT/tmp/$NAME.XXXXXX") || return 1
+  say "Fetching NVIDIA's $FW_VERSION installer (about 400 MB, held in RAM, never executed) ..."
+  if sh "$SHARE/tools/fetch_580_kernel_object.sh" "$work"; then
+    for k in $kinds; do "extract_$k" "$work" || rc=1; done
+  else
+    err "could not fetch the NVIDIA installer"; rc=1
+  fi
+  rm -rf "${work:?}"
+  sync
+  [ $rc = 0 ] && fw_present || { err "firmware preparation failed"; return 1; }
+  say "Firmware prepared and saved to the flash drive."
+}
+place_firmware() {
+  local d
+  for d in nvidia-rs nvidia; do
+    [ -d "$FWSTORE/$d" ] || continue
+    mkdir -p "$ROOT/lib/firmware/$d" && cp -r "$FWSTORE/$d/." "$ROOT/lib/firmware/$d/"
+  done
+}
+
+# --- switching ---------------------------------------------------------------
+# While nvdriver is in use, "modprobe nvidia" (also issued by nvidia-modprobe and the
+# stock plugin) must not pull the stock driver in. The rule disarms itself if this
+# plugin is gone or has released the GPU, so it cannot strand the stock driver.
+block_rules() {
+  local m
+  echo "# Written by the $NAME plugin"
+  for m in nvidia nvidia_uvm nvidia_modeset nvidia_drm; do
+    echo "install $m if [ -e /boot/config/plugins/$NAME.plg ] && [ ! -e /var/run/$NAME.release ]; then exit 1; else /sbin/modprobe --ignore-install $m \$CMDLINE_OPTS; fi"
+  done
+}
+udev_rules() {
+  local n
+  for n in ctl 'gpu[0-9]*'; do echo "KERNEL==\"nvidia-rs-rmapi-$n\", MODE=\"0666\""; done
+  for n in uvm modeset; do echo "KERNEL==\"nvidia-rs-$n\", MODE=\"0666\""; done
+}
+bind_nodes() { [ -x "$SHARE/tools/bind_dev_nodes.sh" ] && "$SHARE/tools/bind_dev_nodes.sh" "$1"; }
+healthy() { timeout 90 nvidia-smi -L 2>/dev/null | grep -q '^GPU 0'; }
+unload() { local m; for m in "$@"; do if has_mod "$m"; then rmmod "$m" || return 1; fi; done; }
+
+load_stock() {
+  touch "$RELEASE"
+  rm -f "${BLOCK:?}" "${LOADED:?}"
+  modprobe nvidia || { err "the stock NVIDIA module did not load; a reboot is needed"; return 1; }
+  modprobe nvidia_uvm 2>/dev/null
+  healthy || { err "the stock driver is loaded but nvidia-smi fails; a reboot is recommended"; return 1; }
+  say "The stock NVIDIA driver is active."
+}
+drop_rs() {
+  bind_nodes --unbind
+  unload nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs
+}
+preflight() {
+  local b d
+  [ -n "$(gpus)" ] || { err "no NVIDIA GPU found"; return 1; }
+  while read -r b _ d; do
+    [ "$d" = vfio-pci ] && say "Note: $b is bound to vfio-pci for VM passthrough and is left alone."
+  done < <(gpus)
+  [ -n "$(userspace_version)" ] || { err "NVIDIA's userspace is missing. Install the \"Nvidia Driver\" plugin first"; return 1; }
+  userspace_ok || { err "nvdriver needs a 580, 615, 620 or 621 series driver in the Nvidia Driver plugin (found $(userspace_version))"; return 1; }
+  valid_modargs "$(cfg MODARGS "")" || { err "the extra module options are not valid name=value pairs"; return 1; }
+  fw_present || { err "GPU firmware has not been prepared yet"; return 1; }
+}
+load_rs() {
+  local extra
+  preflight && wait_idle || return 1
+  if [ "$(active)" = nvdriver ]; then
+    drop_rs || { err "the running nvdriver could not be unloaded; reboot to finish"; return 1; }
+    rm -f "${LOADED:?}"
+  fi
+  if ! install_pkg; then load_stock; return 1; fi
+  read -r -a extra <<<"$(cfg MODARGS "")"
+
+  mkdir -p "${BLOCK%/*}" "${UDEV%/*}"
+  udev_rules > "$UDEV"
+  udevadm control --reload-rules 2>/dev/null
+  place_firmware
+  rm -f "${RELEASE:?}"
+  block_rules > "$BLOCK"
+
+  if ! unload nvidia_drm nvidia_modeset nvidia_uvm nvidia; then
+    err "the stock driver could not be unloaded"; load_stock; return 1
+  fi
+  find "$DEV" -maxdepth 1 \( -name 'nvidia[0-9]*' -o -name nvidiactl -o -name nvidia-uvm -o -name nvidia-modeset \) -exec rm -f {} +
+
+  say "Loading nvdriver $(installed_version) ..."
+  # compat_chardev_major: NVIDIA's libraries only accept nodes on major 195
+  if modprobe nvidia_rs compat_chardev_major=1 uvm_sysfs_compat=1 runtime_engines=1 'pci_target=*' ${extra[@]+"${extra[@]}"}; then
+    for _ in $(seq 1 30); do [ -e "$DEV/nvidia-rs-rmapi-ctl" ] && break; sleep "${NVDRIVER_POLL:-1}"; done
+    if bind_nodes --bind && healthy; then
+      installed_version > "$LOADED"
+      if command -v nvidia-ctk >/dev/null; then
+        mkdir -p "$ROOT/etc/cdi"
+        timeout 60 nvidia-ctk cdi generate --output="$ROOT/etc/cdi/nvidia.yaml" >/dev/null 2>&1
+      fi
+      say "nvdriver $(installed_version) is active."
+      return 0
+    fi
+  fi
+  err "nvdriver did not come up. Its last kernel messages:"
+  dmesg 2>/dev/null | grep -iE 'nvidia_rs|nvdriver' | tail -n 20
+  if drop_rs; then say "Going back to the stock driver."; load_stock
+  else err "nvidia_rs could not be unloaded; reboot to get the stock driver back"; fi
+  return 1
+}
+stop() {
+  if [ "$(active)" = stock ]; then say "The stock driver is already active."; return 0; fi
+  if [ "$(active)" = nvdriver ]; then
+    wait_idle || return 1
+    drop_rs || { err "nvdriver could not be unloaded; reboot to finish"; return 1; }
+  fi
+  load_stock
+}
+
+# --- boot --------------------------------------------------------------------
+sync_boot_block() { # the flash copy keeps the stock module off the GPU from power-on
+  if [ "$(cfg BOOT no)" = yes ]; then
+    mkdir -p "${FLASH_BLOCK%/*}"; block_rules > "$FLASH_BLOCK"
+  else
+    rm -f "${FLASH_BLOCK:?}" "${PENDING:?}"
+  fi
+}
+boot_fallback() { # text
+  say "$1"
+  [ "$(active)" = none ] && load_stock
+  alert alert "$1"
+}
+boot() {
+  cron_setup
+  # The .plg also runs when installed or updated by hand; only switch during startup.
+  if pgrep -x emhttpd >/dev/null 2>&1; then sync_boot_block; return 0; fi
+  if [ "$(cfg BOOT no)" != yes ]; then sync_boot_block; return 0; fi
+  if [ -e "$PENDING" ]; then
+    set_cfg BOOT no; sync_boot_block; sync
+    boot_fallback "The server went down soon after starting with nvdriver. Start at boot was turned off and the stock driver is in use."
+    return 0
+  fi
+  sync_boot_block
+  if [ -z "$(staged)" ]; then
+    say "There is no nvdriver package for kernel $KREL on the flash yet, looking for one."
+    for _ in 1 2 3; do download && break; sleep "${NVDRIVER_POLL:-10}"; done
+    if [ -z "$(staged)" ]; then
+      boot_fallback "nvdriver has no build for kernel $KREL yet. The stock driver is in use."
+      return 0
+    fi
+  fi
+  touch "$PENDING"; sync
+  if load_rs; then
+    # Cleared after a stable period, or by the array-stop event on a clean shutdown.
+    ( sleep "$SETTLE"; rm -f "${PENDING:?}"; sync ) >/dev/null 2>&1 </dev/null &
+    disown
+  else
+    rm -f "${PENDING:?}"
+    boot_fallback "nvdriver could not be started at boot, so the stock driver is used. See the system log."
+  fi
+  return 0
+}
+
+# --- updates -----------------------------------------------------------------
+cron_setup() {
+  mkdir -p "$FLASH"
+  if [ "$(cfg UPDATES download)" = off ]; then
+    rm -f "${CRONFILE:?}"
+  elif [ ! -s "$CRONFILE" ]; then
+    printf '# nvdriver update check\n%d %d * * * /usr/local/emhttp/plugins/%s/scripts/nvdriverctl cron >/dev/null 2>&1\n' \
+      $((RANDOM % 60)) $((RANDOM % 5 + 1)) "$NAME" > "$CRONFILE"
+  fi
+  update_cron >/dev/null 2>&1
+  return 0
+}
+cron() {
+  local v p cur
+  p=$(staged)
+  [ -n "$p" ] || return 0            # never set up on this kernel: nothing to update
+  cur=$(pkg_version "$p")
+  v=$(available) || { say "Update check: nothing published for $KREL, or GitHub is unreachable."; return 0; }
+  v=${v%% *}
+  [ "$(printf '%s\n' "$cur" "$v" | sort -V | tail -n1)" = "$cur" ] && return 0
+  case "$(cfg UPDATES download)" in
+    download)
+      if download; then alert normal "nvdriver $v is downloaded. It is used from the next start of nvdriver (reboot, or the switch button)."
+      else alert warning "nvdriver $v is available but could not be downloaded."; fi;;
+    notify) alert normal "nvdriver $v is available.";;
+  esac
+}
+
+# --- webGUI ------------------------------------------------------------------
+status() {
+  local p
+  p=$(staged)
+  echo "active=$(active)"
+  echo "loaded=$(cat "$LOADED" 2>/dev/null)"
+  echo "staged=${p:+$(pkg_version "$p")}"
+  echo "kernel=$KREL"
+  echo "userspace=$(userspace_version)"
+  echo "userspace_ok=$(userspace_ok && echo yes || echo no)"
+  echo "firmware=$(fw_present && echo yes || echo no)"
+  gpus | sed 's/^/gpu=/'
+}
+check() {
+  local l
+  if l=$(available); then echo "nvdriver ${l%% *} is available for kernel $KREL."
+  else err "nothing is published for kernel $KREL, or GitHub is unreachable"; return 1; fi
+}
+setup() {
+  download || return 1
+  # Do not swap files under a running nvdriver; load_rs installs the new build.
+  if [ "$(active)" != nvdriver ]; then install_pkg || return 1; fi
+  firmware && say "nvdriver is ready. Nothing has been switched yet."
+}
+apply_settings() {
+  local v
+  if ! valid_modargs "$(cfg MODARGS "")"; then set_cfg MODARGS ""; err "invalid extra module options were cleared"; fi
+  v=$(cfg VERSION latest)
+  if [ "$v" != latest ] && ! valid_version "$v"; then set_cfg VERSION latest; err "invalid version, using latest"; fi
+  if [ "$(cfg BOOT no)" = yes ] && { [ -z "$(staged)" ] || ! fw_present; }; then
+    set_cfg BOOT no
+    alert warning "Start at boot was not enabled: use Download and prepare first."
+  fi
+  sync_boot_block
+  cron_setup
+}
+remove() {
+  set_cfg BOOT no
+  sync_boot_block
+  rm -f "${CRONFILE:?}"
+  update_cron >/dev/null 2>&1
+  if [ "$(active)" = nvdriver ]; then stop || say "The stock driver returns after a reboot."; fi
+  touch "$RELEASE"
+  rm -f "${BLOCK:?}" "${UDEV:?}"
+  if [ "$(active)" != nvdriver ]; then removepkg nvdriver >/dev/null 2>&1; depmod -a; fi
+  rm -rf "${FLASH:?}"
+}
+
+locked() {
+  mkdir -p "$RUN"
+  exec 9>"$RUN/$NAME.lock"
+  flock -n 9 || { err "another nvdriver operation is running"; exit 1; }
+  "$@" 9>&-
+}
+
+case "${1:-}" in
+  status|check) "$1";;
+  setup|download|firmware|stop|boot|cron|remove) locked "$1";;
+  start) locked load_rs;;
+  settings) locked apply_settings;;
+  shutdown) rm -f "${PENDING:?}"; sync;;
+  *) echo "usage: nvdriverctl status|check|setup|download|firmware|start|stop|settings|boot|cron|shutdown|remove" >&2; exit 2;;
+esac

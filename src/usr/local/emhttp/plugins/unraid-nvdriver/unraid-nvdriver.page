@@ -1,0 +1,99 @@
+Menu="Utilities"
+Title="nvdriver"
+Icon="microchip"
+Tag="microchip"
+---
+<?php
+$nvd_name = 'unraid-nvdriver';
+$nvd = [];
+$nvd_gpus = [];
+$nvd_lines = [];
+exec("/usr/local/emhttp/plugins/$nvd_name/scripts/nvdriverctl status 2>/dev/null", $nvd_lines);
+foreach ($nvd_lines as $nvd_line) {
+  [$nvd_k, $nvd_v] = array_pad(explode('=', $nvd_line, 2), 2, '');
+  if ($nvd_k === 'gpu') $nvd_gpus[] = $nvd_v; else $nvd[$nvd_k] = $nvd_v;
+}
+$nvd += ['active' => 'none', 'loaded' => '', 'staged' => '', 'kernel' => '', 'userspace' => '', 'userspace_ok' => 'no', 'firmware' => 'no'];
+$nvd_cfg = array_merge(
+  ['BOOT' => 'no', 'UPDATES' => 'download', 'VERSION' => 'latest', 'MODARGS' => ''],
+  @parse_ini_file("/boot/config/plugins/$nvd_name/$nvd_name.cfg", false, INI_SCANNER_RAW) ?: []
+);
+$nvd_h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES);
+$nvd_ready = $nvd['staged'] !== '' && $nvd['firmware'] === 'yes' && $nvd['userspace_ok'] === 'yes';
+$nvd_active = ['nvdriver' => 'nvdriver '.$nvd['loaded'], 'stock' => _('Stock NVIDIA driver')][$nvd['active']] ?? _('No NVIDIA driver loaded');
+$nvd_newer = $nvd['active'] === 'nvdriver' && $nvd['staged'] !== '' && $nvd['staged'] !== $nvd['loaded'];
+?>
+<script>
+function nvdRun(action, title) {
+  openPlugin('nvdriver_task ' + action, title, '', 'refresh');
+}
+function nvdConfirm(action, title, text) {
+  swal({title:title, text:text, type:'warning', showCancelButton:true, confirmButtonText:"_(Proceed)_", cancelButtonText:"_(Cancel)_"},
+    function(ok) { if (ok) setTimeout(function() { nvdRun(action, title); }, 300); });
+}
+</script>
+
+_(Active driver)_:
+: <?=$nvd_h($nvd_active)?><?if ($nvd_newer):?> <span class="orange-text">(<?=$nvd_h($nvd['staged'])?> _(is downloaded; reboot or switch again to use it)_)</span><?endif;?>
+
+_(Unraid kernel)_:
+: <?=$nvd_h($nvd['kernel'])?>
+
+_(GPU)_:
+: <?=$nvd_gpus ? implode('<br>', array_map($nvd_h, $nvd_gpus)) : _('None found')?>
+
+_(NVIDIA userspace)_:
+: <?if ($nvd['userspace'] === ''):?><span class="red-text">_(Missing: install the Nvidia Driver plugin first)_</span><?else:?><?=$nvd_h($nvd['userspace'])?><?if ($nvd['userspace_ok'] !== 'yes'):?> <span class="red-text">_(Not supported: choose a 580 or 620 series driver in the Nvidia Driver plugin)_</span><?endif;?><?endif;?>
+
+_(Downloaded nvdriver)_:
+: <?=$nvd['staged'] === '' ? _('None') : $nvd_h($nvd['staged'])?>
+
+_(GPU firmware)_:
+: <?=$nvd['firmware'] === 'yes' ? _('Prepared') : _('Not prepared')?>
+
+&nbsp;
+: <span class="inline-block">
+    <input type="button" value="_(Check for updates)_" onclick="nvdRun('check','_(Check for updates)_')">
+    <input type="button" value="_(Download and prepare)_" onclick="nvdRun('setup','_(Download and prepare)_')">
+    <input type="button" value="_(Switch to nvdriver)_"<?=$nvd_ready ? '' : ' disabled'?> onclick="nvdConfirm('start','_(Switch to nvdriver)_','_(This is pre-1.0 kernel code and a fault can crash the server. Stop containers that use the GPU first.)_')">
+    <input type="button" value="_(Switch to stock)_"<?=$nvd['active'] === 'stock' ? ' disabled' : ''?> onclick="nvdConfirm('stop','_(Switch to stock)_','_(Stop containers that use the GPU first.)_')">
+  </span>
+
+<form markdown="1" method="POST" action="/update.php" target="progressFrame">
+<input type="hidden" name="#file" value="<?=$nvd_name?>/<?=$nvd_name?>.cfg">
+<input type="hidden" name="#command" value="/plugins/<?=$nvd_name?>/scripts/apply_settings">
+
+_(Start nvdriver at boot)_:
+: <select name="BOOT">
+  <?=mk_option($nvd_cfg['BOOT'], 'no', _('No'))?>
+  <?=mk_option($nvd_cfg['BOOT'], 'yes', _('Yes'))?>
+  </select>
+
+> Try nvdriver with the switch button first. If the server goes down within five minutes of booting with nvdriver, the next boot uses the stock driver and turns this off.
+
+_(Updates)_:
+: <select name="UPDATES">
+  <?=mk_option($nvd_cfg['UPDATES'], 'download', _('Download, use from next start'))?>
+  <?=mk_option($nvd_cfg['UPDATES'], 'notify', _('Notify only'))?>
+  <?=mk_option($nvd_cfg['UPDATES'], 'off', _('Off'))?>
+  </select>
+
+> Checked once a day. A running driver is never replaced underneath your containers.
+
+_(Version)_:
+: <input type="text" name="VERSION" maxlength="20" value="<?=$nvd_h($nvd_cfg['VERSION'])?>">
+
+> Enter latest, or a release number such as 0.4.0 to stay on it.
+
+_(Extra module options)_:
+: <input type="text" name="MODARGS" maxlength="200" value="<?=$nvd_h($nvd_cfg['MODARGS'])?>">
+
+> Space-separated name=value options for nvidia_rs. Leave empty unless you need one.
+
+&nbsp;
+: <span class="inline-block">
+    <input type="submit" value="_(Apply)_" disabled>
+    <input type="button" value="_(Done)_" onclick="done()">
+  </span>
+
+</form>

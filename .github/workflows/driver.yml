@@ -1,0 +1,63 @@
+name: Build nvdriver
+# Builds every missing (Unraid kernel, nvdriver release) pair. This is what keeps servers up to date.
+on:
+  schedule:
+    - cron: '23 14 * * *'
+  workflow_dispatch:
+    inputs:
+      kernels: {description: 'Kernels, space separated (blank: newest six)', required: false}
+      version: {description: 'nvdriver release (blank: newest stable)', required: false}
+permissions:
+  contents: read
+concurrency: driver
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: plan
+        env:
+          KERNELS: ${{ inputs.kernels }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          matrix=$(ci/plan.sh "$KERNELS" "$VERSION")
+          echo "$matrix"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+  build:
+    needs: plan
+    if: ${{ needs.plan.outputs.matrix != '{"include":[]}' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      # gcc_14.2.0, pinned by digest. A kernel built with another compiler fails the build with a clear message.
+      IMAGE: ghcr.io/ich777/unraid_kernel@sha256:4de2638e4614878b0a55df8bf7db93a8b643d6f221904a846d532c719b84440f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          mkdir -p "out/${{ matrix.kernel }}"
+          docker run --rm --entrypoint /bin/bash -v "$PWD/ci:/ci:ro" -v "$PWD/out/${{ matrix.kernel }}:/out" "$IMAGE" \
+            /ci/build-driver.sh "${{ matrix.kernel }}" "${{ matrix.version }}" /out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.kernel }}
+          path: out # keeps the <kernel>/ folder inside the artifact
+          if-no-files-found: error
+  publish:
+    needs: build
+    # Publish the kernels that built even if another one failed.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {path: out, merge-multiple: true}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/publish-driver.sh out
