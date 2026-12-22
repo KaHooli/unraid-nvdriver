@@ -7,10 +7,13 @@ kernel=$1 version=$2 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
 work=${WORK:-/work}
 export PATH=$work/rustup/current/bin:$PATH
+export LD_LIBRARY_PATH=$work/lib   # one library the image is missing
 
 missing=
-for t in gcc ld make python3 rustc modinfo strip objcopy nm tar xz; do command -v "$t" >/dev/null || missing+=" $t"; done
-[ -z "$missing" ] || { echo "missing in the builder image:$missing" >&2; exit 1; }
+for t in gcc ld make python3 rustc modinfo strip objcopy objdump readelf nm tar xz; do
+  "$t" --version >/dev/null 2>&1 || missing+=" $t"
+done
+[ -z "$missing" ] || { echo "missing or broken in the builder image:$missing" >&2; exit 1; }
 rustc --version
 
 [ "$(cat "$work/linux/include/config/kernel.release")" = "$kernel" ]

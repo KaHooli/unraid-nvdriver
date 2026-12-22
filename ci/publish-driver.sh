@@ -1,6 +1,7 @@
 #!/bin/bash
 # publish-driver.sh DIR - upload DIR/<kernel>/nvdriver-*.txz to the release named after the kernel.
 set -euo pipefail
+shopt -s nullglob   # nothing built: nothing to publish
 for d in "$1"/*/; do
   kernel=$(basename "$d")
   gh release view "$kernel" >/dev/null 2>&1 ||
