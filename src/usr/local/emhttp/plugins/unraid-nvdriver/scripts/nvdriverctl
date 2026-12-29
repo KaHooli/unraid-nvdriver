@@ -296,11 +296,23 @@ bind_nodes() { [ -x "$SHARE/tools/bind_dev_nodes.sh" ] && "$SHARE/tools/bind_dev
 healthy() { timeout 90 nvidia-smi -L 2>/dev/null | grep -q '^GPU 0'; }
 unload() { local m; for m in "$@"; do if has_mod "$m"; then rmmod "$m" || return 1; fi; done; }
 
+# load_rs removes the stock device nodes. nvidia-smi recreates all but nvidia-uvm, which CUDA and
+# NVENC need. Programs running as root create it themselves; a container user cannot.
+uvm_node() {
+  local major
+  nvidia-modprobe -c 0 -u 2>/dev/null
+  major=$(awk '$2 == "nvidia-uvm" { print $1; exit }' "$ROOT/proc/devices" 2>/dev/null)
+  [ -n "$major" ] || return 1
+  [ "$(stat -c %t:%T "$DEV/nvidia-uvm" 2>/dev/null)" = "$(printf %x:0 "$major")" ] && return 0
+  rm -f "${DEV:?}/nvidia-uvm"
+  mknod -m 666 "$DEV/nvidia-uvm" c "$major" 0
+}
 load_stock() {
   touch "$RELEASE"
   rm -f "${BLOCK:?}" "${LOADED:?}"
   modprobe nvidia || { err "the stock NVIDIA module did not load; a reboot is needed"; return 1; }
   modprobe nvidia_uvm 2>/dev/null
+  uvm_node || say "Warning: $DEV/nvidia-uvm is missing, so CUDA and video encoding may not work until a reboot."
   healthy || { err "the stock driver is loaded but nvidia-smi fails; a reboot is recommended"; return 1; }
   say "The stock NVIDIA driver is active."
   start_persistenced
