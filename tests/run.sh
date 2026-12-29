@@ -103,6 +103,24 @@ prepared; mkdir -p "$R/proc/4242/fd"; echo ffmpeg > "$R/proc/4242/comm"; ln -s /
 ok "a busy GPU is refused" has "PID 4242 ffmpeg"
 ok "a busy GPU is not touched" test ! -s "$R/calls"
 
+persist() { # a real process that the fake /proc shows as nvidia-persistenced
+  sleep 300 & PD=$!
+  mkdir -p "$R/proc/$PD/fd"; echo nvidia-persiste > "$R/proc/$PD/comm"
+  printf 'nvidia-persistenced\0--verbose\0' > "$R/proc/$PD/cmdline"; ln -s /dev/nvidia0 "$R/proc/$PD/fd/3"
+}
+stub nvidia-persistenced <<<'echo "persistenced $*" >> "$R/calls"'
+stub sleep <<<'for p in "$R"/proc/[0-9]*; do n=${p##*/}; command kill -0 "$n" 2>/dev/null || rm -rf "${p:?}"; done; exec /bin/sleep "$@"'
+prepared; persist; ctl start
+ok "nvidia-persistenced does not block the switch" mod nvidia_rs
+ok "nvidia-persistenced is stopped" no kill -0 "$PD"
+ctl stop
+ok "nvidia-persistenced returns with stock" grep -q '^persistenced --verbose$' "$R/calls"
+prepared; persist; mkdir -p "$R/proc/$$/fd"; echo ffmpeg > "$R/proc/$$/comm"; ln -s /dev/nvidia0 "$R/proc/$$/fd/5"; ctl start
+ok "a real GPU user still blocks the switch" has "ffmpeg"
+ok "and nvidia-persistenced is then left alone" kill -0 "$PD"
+kill "$PD"
+rm -f "$bin/sleep"; hash -r
+
 prepared; ln -sf libnvidia-ml.so.595.71.05 "$R/usr/lib64/libnvidia-ml.so.1"; ctl start
 ok "unsupported userspace is refused" has "needs a 580"
 fresh; ctl start

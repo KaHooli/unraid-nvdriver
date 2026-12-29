@@ -46,7 +46,7 @@ activity. It emails you first; re-enable *Build nvdriver* there or updates stop 
 | The GPU is in use | The switch is refused and the processes are listed |
 | The server goes down within 5 minutes of booting with nvdriver | The next boot uses the stock driver, turns *Start at boot* off and notifies you |
 | An Unraid update brings a kernel without a build | The stock driver is used and you are notified |
-| You cannot reach the webGUI | Delete `config/plugins/unraid-nvdriver.plg` and `config/modprobe.d/unraid-nvdriver.conf` from the flash drive and reboot |
+| You cannot reach the webGUI | Boot Unraid in **Safe Mode** (no plugins), delete `/boot/config/plugins/unraid-nvdriver.plg` and `/boot/config/modprobe.d/unraid-nvdriver.conf`, and reboot. With a USB flash drive you can also delete them on another computer |
 
 A hard kernel hang still needs a manual reset. No plugin can prevent that.
 

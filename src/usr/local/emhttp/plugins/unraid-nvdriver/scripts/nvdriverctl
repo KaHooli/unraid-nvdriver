@@ -22,6 +22,7 @@ BLOCK=$ROOT/etc/modprobe.d/$NAME.conf
 UDEV=$ROOT/etc/udev/rules.d/70-$NAME.rules
 RUN=$ROOT/var/run
 RELEASE=$RUN/$NAME.release     # present: the stock nvidia module may load
+PERSIST=$RUN/$NAME.persistenced  # command line of the persistence daemon we stopped
 LOADED=$RUN/$NAME.loaded       # version of the nvdriver module now in the kernel
 EMHTTP=$ROOT/usr/local/emhttp/plugins/$NAME
 SHARE=$ROOT/usr/local/share/nvdriver
@@ -114,13 +115,33 @@ gpu_users() {
     while read -r p; do p=${p%/fd}; echo "${p##*/} $(cat "$p/comm" 2>/dev/null)"; done
   set -f
 }
+# nvidia-persistenced only keeps the GPU initialised and does no work of its own, so it is
+# stopped for a switch and started again with the stock driver. (comm is cut to 15 characters.)
+stop_persistenced() {
+  local pid c
+  while read -r pid c; do
+    [ "$c" = nvidia-persiste ] || continue
+    tr '\0' '\n' < "$ROOT/proc/$pid/cmdline" > "$PERSIST"
+    say "Stopping nvidia-persistenced (PID $pid) for the switch."
+    kill "$pid"
+  done < <(gpu_users)
+}
+start_persistenced() {
+  local cmd
+  [ -s "$PERSIST" ] || return 0
+  mapfile -t cmd < "$PERSIST"
+  rm -f "${PERSIST:?}"
+  "${cmd[@]}" </dev/null >/dev/null 2>&1 && say "nvidia-persistenced is running again."
+}
 wait_idle() {
-  local u=""
-  for _ in 1 2 3 4 5; do   # monitors poll nvidia-smi briefly; let them finish
+  local u="" stopped=""
+  for _ in 1 2 3 4 5 6; do   # monitors poll nvidia-smi briefly; let them finish
     u=$(gpu_users)
     [ -z "$u" ] && return 0
+    if [ -z "$stopped" ] && ! grep -qv ' nvidia-persiste$' <<<"$u"; then stop_persistenced; stopped=1; fi
     sleep "${NVDRIVER_POLL:-2}"
   done
+  [ "$(active)" = stock ] && start_persistenced
   err "the GPU is in use. Stop these processes (or the containers they belong to) and try again:"
   while read -r l; do echo "  PID $l"; done <<<"$u"
   return 1
@@ -282,6 +303,8 @@ load_stock() {
   modprobe nvidia_uvm 2>/dev/null
   healthy || { err "the stock driver is loaded but nvidia-smi fails; a reboot is recommended"; return 1; }
   say "The stock NVIDIA driver is active."
+  start_persistenced
+  return 0
 }
 drop_rs() {
   bind_nodes --unbind
