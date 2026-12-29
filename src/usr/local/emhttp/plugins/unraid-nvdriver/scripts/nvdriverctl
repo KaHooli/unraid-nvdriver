@@ -306,9 +306,21 @@ load_stock() {
   start_persistenced
   return 0
 }
+# nvidia_rs holds a reference on itself for every GPU it has enabled DMA on, so it can only be
+# unloaded once its GPUs are unbound. A stuck unbind cannot be killed, hence the bounded wait.
+unbind_rs() {
+  local drv=$ROOT/sys/bus/pci/drivers/nvidia_rs b pid
+  while read -r b; do
+    [ -n "$b" ] || continue
+    ( echo "$b" > "$drv/unbind" ) >/dev/null 2>&1 </dev/null &
+    pid=$!
+    for _ in $(seq 1 "${NVDRIVER_UNBIND_WAIT:-60}"); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$pid" 2>/dev/null || ! wait "$pid"; then err "GPU $b did not detach from nvdriver"; return 1; fi
+  done <<<"$(find "$drv" -maxdepth 1 -name '*:*:*.*' -printf '%f\n' 2>/dev/null)"
+}
 drop_rs() {
   bind_nodes --unbind
-  unload nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs
+  unload nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem && unbind_rs && unload nvidia_rs
 }
 preflight() {
   local b d
