@@ -32,11 +32,17 @@ echo "modprobe $*" >> "$R/calls"
 if [ "$1" = nvidia_rs ]; then
   [ -e "$R/rs-broken" ] && exit 1
   touch "$R/dev/nvidia-rs-rmapi-ctl"
+  # as in sysfs: a bound GPU is a link here, and it pins the module until it is unbound
+  d=$R/sys/bus/pci/drivers/nvidia_rs; mkdir -p "$d"; : > "$d/unbind"
+  ln -sfn ../../devices/0000:10:00.0 "$d/0000:10:00.0"
 elif grep -q "^install $1 " "$R"/etc/modprobe.d/*.conf 2>/dev/null && [ ! -e "$R/var/run/unraid-nvdriver.release" ]; then exit 1; fi
 echo "$1 1 0" >> "$R/proc/modules"
 EOF
 stub rmmod <<'EOF'
 echo "rmmod $*" >> "$R/calls"
+if [ "$1" = nvidia_rs ] && ! grep -qx 0000:10:00.0 "$R/sys/bus/pci/drivers/nvidia_rs/unbind"; then
+  echo "rmmod: ERROR: Module nvidia_rs is in use" >&2; exit 1
+fi
 grep -v "^$1 " "$R/proc/modules" > "$R/proc/modules.new"; mv "$R/proc/modules.new" "$R/proc/modules"
 EOF
 export PATH=$bin:$PATH NVDRIVER_POLL=0 NVDRIVER_SETTLE=0
@@ -92,6 +98,12 @@ ok "stock cannot be pulled in while active" no mod nvidia
 ctl stop
 ok "switch back restores stock" mod nvidia
 ok "switch back removes nvidia_rs" no mod nvidia_rs
+
+prepared; ctl start; rm "$R/sys/bus/pci/drivers/nvidia_rs/unbind"; mkfifo "$R/sys/bus/pci/drivers/nvidia_rs/unbind"
+: > "$R/calls"; NVDRIVER_UNBIND_WAIT=1 ctl stop
+ok "a GPU that will not detach is reported" has "did not detach"
+ok "and unloading is then not attempted" no grep -q "^rmmod nvidia_rs$" "$R/calls"
+timeout 5 cat "$R/sys/bus/pci/drivers/nvidia_rs/unbind" > /dev/null   # release the waiting writer
 
 prepared; touch "$R/rs-broken"; ctl start
 ok "failed module load falls back to stock" mod nvidia
