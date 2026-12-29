@@ -24,6 +24,8 @@ stub update_cron <<<'exit 0'
 stub dmesg <<<'echo "nvidia_rs: simulated failure"'
 stub removepkg <<<'exit 0'
 stub nvidia-ctk <<<'exit 0'
+stub nvidia-modprobe <<<'exit 1'
+stub mknod <<<'echo "mknod $*" >> "$R/calls"; touch "$3"'
 stub pgrep <<<'[ -e "$R/emhttpd-running" ]'
 stub upgradepkg <<<'for a; do :; done; tar -xJf "$a" -C "$R"'
 stub nvidia-smi <<<'[ -e "$R/smi-broken" ] && grep -q "^nvidia_rs " "$R/proc/modules" && exit 1; grep -qE "^nvidia(_rs)? " "$R/proc/modules" && echo "GPU 0: Quadro P620"'
@@ -68,6 +70,7 @@ fresh() { # a server with the stock 580 plugin and a Quadro P620
   echo 0x10de > "$g/vendor"; echo 0x1cb6 > "$g/device"; echo 0x030000 > "$g/class"
   touch "$R/usr/lib64/libnvidia-ml.so.580.196.07"; ln -s libnvidia-ml.so.580.196.07 "$R/usr/lib64/libnvidia-ml.so.1"
   printf 'nvidia_uvm 1 0\nnvidia 1 1\n' > "$R/proc/modules"
+  printf 'Character devices:\n195 nvidia\n241 nvidia-uvm\n' > "$R/proc/devices"; touch "$R/dev/nvidia-uvm"
   printf '#!/bin/bash\necho "$*" >> "$R/notices"\n' > "$R/usr/local/emhttp/webGui/scripts/notify"
   chmod +x "$R/usr/local/emhttp/webGui/scripts/notify"
   touch "$R/emhttpd-running" "$R/calls" "$R/notices"
@@ -97,6 +100,7 @@ modprobe nvidia
 ok "stock cannot be pulled in while active" no mod nvidia
 ctl stop
 ok "switch back restores stock" mod nvidia
+ok "switch back recreates the CUDA device node" grep -qx "mknod -m 666 $R/dev/nvidia-uvm c 241 0" "$R/calls"
 ok "switch back removes nvidia_rs" no mod nvidia_rs
 
 prepared; ctl start; rm "$R/sys/bus/pci/drivers/nvidia_rs/unbind"; mkfifo "$R/sys/bus/pci/drivers/nvidia_rs/unbind"
