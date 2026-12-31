@@ -13,7 +13,7 @@ foreach ($nvd_lines as $nvd_line) {
   [$nvd_k, $nvd_v] = array_pad(explode('=', $nvd_line, 2), 2, '');
   if ($nvd_k === 'gpu') $nvd_gpus[] = $nvd_v; else $nvd[$nvd_k] = $nvd_v;
 }
-$nvd += ['active' => 'none', 'loaded' => '', 'staged' => '', 'kernel' => '', 'userspace' => '', 'userspace_ok' => 'no', 'firmware' => 'no'];
+$nvd += ['active' => 'none', 'loaded' => '', 'staged' => '', 'kernel' => '', 'userspace' => '', 'userspace_ok' => 'no', 'firmware' => 'no', 'firmware_stale' => 'no'];
 $nvd_cfg = array_merge(
   ['BOOT' => 'no', 'UPDATES' => 'download', 'VERSION' => 'latest', 'MODARGS' => ''],
   @parse_ini_file("/boot/config/plugins/$nvd_name/$nvd_name.cfg", false, INI_SCANNER_RAW) ?: []
@@ -49,7 +49,7 @@ _(Downloaded nvdriver)_:
 : <?=$nvd['staged'] === '' ? _('None') : $nvd_h($nvd['staged'])?>
 
 _(GPU firmware)_:
-: <?=$nvd['firmware'] === 'yes' ? _('Prepared') : _('Not prepared')?>
+: <?=$nvd['firmware'] === 'yes' ? _('Prepared') : _('Not prepared')?><?if ($nvd['firmware'] === 'yes' && $nvd['firmware_stale'] === 'yes'):?> <span class="orange-text">(_(prepared by another nvdriver release; press Download and prepare to refresh it)_)</span><?endif;?>
 
 &nbsp;
 : <span class="inline-block">
