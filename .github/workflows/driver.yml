@@ -3,13 +3,15 @@ name: Build nvdriver
 on:
   schedule:
     - cron: '23 14 * * *'
+  pull_request: # build what is missing, but do not publish it
+    paths: [ci/plan.sh, ci/fetch-driver.sh, ci/build-driver.sh, ci/mkpkg.sh, .github/workflows/driver.yml]
   workflow_dispatch:
     inputs:
       kernels: {description: 'Kernels, space separated (blank: newest six)', required: false}
       version: {description: 'nvdriver release (blank: newest stable)', required: false}
 permissions:
   contents: read
-concurrency: driver
+concurrency: driver${{ github.event_name == 'pull_request' && '-pr' || '' }}
 jobs:
   plan:
     runs-on: ubuntu-24.04
@@ -51,7 +53,7 @@ jobs:
   publish:
     needs: build
     # Publish the kernels that built even if another one failed.
-    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.build.result != 'skipped' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

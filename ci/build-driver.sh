@@ -24,7 +24,10 @@ commit=$(cat "$work/commit")
 cd "$work/nvdriver"
 
 # Upstream's own module checks run as part of this target and fail the build.
-make modules KERNEL_UNAME="$kernel" KERNEL_SOURCES="$work/linux" KERNEL_OUTPUT="$work/linux"
+# delay-objtool: nvdriver 0.5.0 runs the kernel's objtool on its Rust object, which is already linked
+# and so is refused without --link. This is the kernel's own switch (used for IBT and LTO) to run
+# objtool once, with --link, on each finished module instead of on every object.
+make modules KERNEL_UNAME="$kernel" KERNEL_SOURCES="$work/linux" KERNEL_OUTPUT="$work/linux" delay-objtool=y
 
 echo "== package"
 stage=$work/stage
@@ -37,8 +40,9 @@ for m in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem; do
   [ "${magic%% *}" = "$kernel" ] || { echo "$m built for '$magic'" >&2; exit 1; }
   strip --strip-debug -o "$mods/$m.ko" "$ko"
 done
+parms=$(modinfo -F parm "$mods/nvidia_rs.ko")   # not piped: grep -q would stop modinfo early and fail the pipe
 for p in compat_chardev_major uvm_sysfs_compat runtime_engines pci_target; do
-  modinfo -F parm "$mods/nvidia_rs.ko" | grep -q "^$p:" || { echo "module option $p is gone; the plugin needs updating" >&2; exit 1; }
+  grep -q "^$p:" <<<"$parms" || { echo "module option $p is gone; the plugin needs updating" >&2; exit 1; }
 done
 install -m 755 tools/bind_dev_nodes.sh tools/fetch_580_kernel_object.sh tools/extract_gv100_firmware.py "$share/tools/"
 cp LICENSE NOTICE.txt licenses/* "$share/licenses/"

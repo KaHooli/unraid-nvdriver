@@ -106,6 +106,14 @@ fw_present() {
   done
 }
 
+# A release can add records to the pre-GSP packs, which its extractor then has to make again.
+# The packs remember the extractor that made them. Older packs keep working, so this only advises.
+EXTRACTOR=$SHARE/tools/extract_gv100_firmware.py
+FWMARK=$FWSTORE/nvidia-rs/$FW_VERSION/extractor.sha256
+fw_stale() {
+  grep -qx pregsp <<<"$(fw_needed)" && [ -s "$EXTRACTOR" ] && [ "$(sum "$EXTRACTOR")" != "$(cat "$FWMARK" 2>/dev/null)" ]
+}
+
 # Processes holding an NVIDIA node open. Finding them first means we never tear
 # down half of a working setup.
 gpu_users() {
@@ -222,7 +230,7 @@ install_pkg() {
 # NVIDIA's signed firmware is not redistributed by this project. It is taken, on this
 # server, from NVIDIA's own installer, using nvdriver's own unmodified tools.
 extract_pregsp() { # workdir
-  local tool=extract_gv100_firmware.py
+  local tool=${EXTRACTOR##*/}
   mkdir -p "$1/out"
   say "Extracting pre-GSP firmware ..."
   if command -v python3 >/dev/null; then
@@ -238,7 +246,8 @@ extract_pregsp() { # workdir
   fi
   [ -s "$1/out/gp10x.fw" ] || return 1
   mkdir -p "$FWSTORE/nvidia-rs/$FW_VERSION"
-  find "$1/out" -name '*.fw' -exec cp -f {} "$FWSTORE/nvidia-rs/$FW_VERSION/" \;
+  find "$1/out" -name '*.fw' -exec cp -f -t "$FWSTORE/nvidia-rs/$FW_VERSION/" {} + &&
+    sum "$EXTRACTOR" > "$FWMARK"
 }
 extract_gsp() { # workdir
   local run=$1/NVIDIA-Linux-x86_64-$FW_VERSION.run skip
@@ -253,7 +262,7 @@ firmware() {
   local kinds work k rc=0
   kinds=$(fw_needed)
   [ -n "$kinds" ] || { err "no NVIDIA GPU found"; return 1; }
-  if fw_present; then say "Firmware is already prepared."; return 0; fi
+  if fw_present && ! fw_stale; then say "Firmware is already prepared."; return 0; fi
   [ -d "$SHARE/tools" ] || { err "install the nvdriver package first"; return 1; }
   command -v zstd >/dev/null || { err "zstd is missing on this system"; return 1; }
   work=$(mktemp -d "$ROOT/tmp/$NAME.XXXXXX") || return 1
@@ -378,6 +387,7 @@ load_rs() {
         timeout 60 nvidia-ctk cdi generate --output="$ROOT/etc/cdi/nvidia.yaml" >/dev/null 2>&1
       fi
       say "nvdriver $(installed_version) is active."
+      if fw_stale; then say "Note: the GPU firmware was prepared by another nvdriver release. Press Download and prepare to refresh it, then switch again."; fi
       return 0
     fi
   fi
@@ -479,6 +489,7 @@ status() {
   echo "userspace=$(userspace_version)"
   echo "userspace_ok=$(userspace_ok && echo yes || echo no)"
   echo "firmware=$(fw_present && echo yes || echo no)"
+  echo "firmware_stale=$(fw_stale && echo yes || echo no)"
   gpus | sed 's/^/gpu=/'
 }
 check() {

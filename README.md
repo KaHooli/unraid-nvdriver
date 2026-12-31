@@ -19,6 +19,8 @@ important work stopped, and leave *Start at boot* off until you trust it.
 - NVIDIA's firmware is not redistributed here. *Download and prepare* extracts it on your server
   from NVIDIA's 580.178.04 installer (about 400 MB). That needs Python, or the Docker service
   running so it can use a throwaway `python:3-alpine` container.
+  Some nvdriver releases extract more than earlier ones (0.5.0 does, for Maxwell and the Tesla P100).
+  The settings page then asks you to press *Download and prepare* again. The old files keep working.
 
 ## Builds
 

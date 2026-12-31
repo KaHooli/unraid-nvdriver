@@ -137,6 +137,25 @@ ok "and nvidia-persistenced is then left alone" kill -0 "$PD"
 kill "$PD"
 rm -f "$bin/sleep"; hash -r
 
+# A release whose extractor changed: old packs keep working and are refreshed on request.
+stub zstd <<<'exit 0'
+stub python3 <<<'while [ $# -gt 0 ]; do if [ "$1" = --out ]; then echo new > "${2%/*}/gp10x.fw"; fi; shift; done'
+prepared
+tools=$R/usr/local/share/nvdriver/tools; fw=$F/firmware/nvidia-rs/580.178.04/gp10x.fw
+echo v2 > "$tools/extract_gv100_firmware.py"; echo 'exit 1' > "$tools/fetch_580_kernel_object.sh"
+ctl status
+ok "firmware from another release is reported" has '^firmware_stale=yes$'
+ctl setup
+ok "a failed refresh keeps the old firmware" grep -qx fw "$fw"
+ctl start
+ok "older firmware does not block the switch" mod nvidia_rs
+ok "older firmware is mentioned" has "prepared by another nvdriver release"
+echo 'exit 0' > "$tools/fetch_580_kernel_object.sh"; ctl setup
+ok "setup refreshes older firmware" grep -qx new "$fw"
+ctl status
+ok "refreshed firmware is current" has '^firmware_stale=no$'
+rm -f "$bin/python3" "$bin/zstd"; hash -r
+
 prepared; ln -sf libnvidia-ml.so.595.71.05 "$R/usr/lib64/libnvidia-ml.so.1"; ctl start
 ok "unsupported userspace is refused" has "needs a 580"
 fresh; ctl start
