@@ -21,6 +21,8 @@ $nvd_cfg = array_merge(
 $nvd_h = fn($s) => htmlspecialchars((string)$s, ENT_QUOTES);
 $nvd_ready = $nvd['staged'] !== '' && $nvd['firmware'] === 'yes' && $nvd['userspace_ok'] === 'yes';
 $nvd_active = ['nvdriver' => 'nvdriver '.$nvd['loaded'], 'stock' => _('Stock NVIDIA driver')][$nvd['active']] ?? _('No NVIDIA driver loaded');
+// Kept off the page line below: Unraid's translator would pair this gettext call with a translation tag's end there.
+$nvd_firmware = $nvd['firmware'] === 'yes' ? _('Prepared') : _('Not prepared');
 $nvd_newer = $nvd['active'] === 'nvdriver' && $nvd['staged'] !== '' && $nvd['staged'] !== $nvd['loaded'];
 ?>
 <script>
@@ -49,7 +51,7 @@ _(Downloaded nvdriver)_:
 : <?=$nvd['staged'] === '' ? _('None') : $nvd_h($nvd['staged'])?>
 
 _(GPU firmware)_:
-: <?=$nvd['firmware'] === 'yes' ? _('Prepared') : _('Not prepared')?><?if ($nvd['firmware'] === 'yes' && $nvd['firmware_stale'] === 'yes'):?> <span class="orange-text">(_(prepared by another nvdriver release; press Download and prepare to refresh it)_)</span><?endif;?>
+: <?=$nvd_h($nvd_firmware)?><?if ($nvd['firmware'] === 'yes' && $nvd['firmware_stale'] === 'yes'):?> <span class="orange-text">(_(prepared by another nvdriver release; press Download and prepare to refresh it)_)</span><?endif;?>
 
 &nbsp;
 : <span class="inline-block">

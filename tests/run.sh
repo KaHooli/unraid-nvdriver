@@ -212,6 +212,8 @@ if command -v php >/dev/null; then
   php -r '$x=simplexml_load_file($argv[1],null,LIBXML_NOCDATA|LIBXML_NOENT); exit($x && (string)$x->FILE[1]->SHA256===hash_file("sha256",$argv[2]) && basename($x->FILE[1]["Name"])===basename($argv[2]) ? 0 : 1);' "$tmp/dist/unraid-nvdriver.plg" "$pkg" 2>> "$tmp/log"
   ok ".plg parses and matches its package" test $? = 0
   sed '1,/^---$/d' "$here/src/usr/local/emhttp/plugins/unraid-nvdriver/unraid-nvdriver.page" > "$tmp/page.php"
+  # Unraid replaces _(text)_ before PHP sees the page (parse_text in Translations.php), so check the result of that
+  php -r 'file_put_contents($argv[1], preg_replace_callback("/_\((.+?)\)_/m", fn($m) => $m[1], file_get_contents($argv[1])));' "$tmp/page.php"
   php -d short_open_tag=1 -l "$tmp/page.php" >> "$tmp/log" 2>&1; ok "settings page is valid PHP" test $? = 0
   php -l "$here/src/usr/local/emhttp/plugins/unraid-nvdriver/scripts/nvdriver_task" >> "$tmp/log" 2>&1; ok "task runner is valid PHP" test $? = 0
 fi
