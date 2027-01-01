@@ -24,6 +24,7 @@ RUN=$ROOT/var/run
 RELEASE=$RUN/$NAME.release     # present: the stock nvidia module may load
 PERSIST=$RUN/$NAME.persistenced  # command line of the persistence daemon we stopped
 LOADED=$RUN/$NAME.loaded       # version of the nvdriver module now in the kernel
+NOCUDA=$RUN/$NAME.nocuda       # GPUs the loaded nvdriver reported as unable to run CUDA
 EMHTTP=$ROOT/usr/local/emhttp/plugins/$NAME
 SHARE=$ROOT/usr/local/share/nvdriver
 DEV=$ROOT/dev
@@ -112,6 +113,41 @@ EXTRACTOR=$SHARE/tools/extract_gv100_firmware.py
 FWMARK=$FWSTORE/nvidia-rs/$FW_VERSION/extractor.sha256
 fw_stale() {
   grep -qx pregsp <<<"$(fw_needed)" && [ -s "$EXTRACTOR" ] && [ "$(sum "$EXTRACTOR")" != "$(cat "$FWMARK" 2>/dev/null)" ]
+}
+
+# nvidia-smi works on these GPUs, but nvdriver does not start their graphics controller (FECS), so
+# CUDA and GPU transcoding fail: Maxwell 2 (GM20x) and Pascal, as of 0.5.0. GM107 and GM108 are left
+# out because 0.5.0 can start theirs. Drop a family here once an nvdriver release supports it.
+no_cuda_id() { # device-id
+  local i=$(($1))
+  ((i == 0x13ad || i == 0x13ae || (i >= 0x13be && i < 0x1740) || (i >= 0x17c0 && i < 0x1800) || (i >= 0x1b00 && i < 0x1d80)))
+}
+no_cuda_expected() {
+  local b id drv
+  while read -r b id drv; do
+    [ "$drv" != vfio-pci ] && no_cuda_id "$id" && echo "$b"
+  done < <(gpus)
+  return 0
+}
+# From 0.5.0 the driver logs this itself when it starts a GPU. Only the latest start of each counts.
+no_cuda_logged() {
+  dmesg 2>/dev/null | awk '
+    match($0, /nvidia_rs [0-9a-f]+:[0-9a-f]+:[0-9a-f]+\.[0-9a-f]:/) {
+      b = substr($0, RSTART + 10, RLENGTH - 11)
+      if (/DMA preparation complete/) delete bad[b]
+      if (/CUDA does not run on/) bad[b] = 1
+    }
+    END { for (b in bad) print b }' | sort
+}
+# What the running driver reported wins over what is expected of the card.
+no_cuda() {
+  if [ "$(active)" = nvdriver ] && [ -e "$NOCUDA" ]; then cat "$NOCUDA"; else no_cuda_expected; fi
+}
+warn_no_cuda() {
+  local b
+  for b in $(no_cuda); do
+    say "WARNING: nvdriver cannot run CUDA on GPU $b yet, so GPU transcoding does not work on it. Containers fail or fall back to the CPU. Use the stock driver for that."
+  done
 }
 
 # Processes holding an NVIDIA node open. Finding them first means we never tear
@@ -318,7 +354,7 @@ uvm_node() {
 }
 load_stock() {
   touch "$RELEASE"
-  rm -f "${BLOCK:?}" "${LOADED:?}"
+  rm -f "${BLOCK:?}" "${LOADED:?}" "${NOCUDA:?}"
   modprobe nvidia || { err "the stock NVIDIA module did not load; a reboot is needed"; return 1; }
   modprobe nvidia_uvm 2>/dev/null
   uvm_node || say "Warning: $DEV/nvidia-uvm is missing, so CUDA and video encoding may not work until a reboot."
@@ -359,7 +395,7 @@ load_rs() {
   preflight && wait_idle || return 1
   if [ "$(active)" = nvdriver ]; then
     drop_rs || { err "the running nvdriver could not be unloaded; reboot to finish"; return 1; }
-    rm -f "${LOADED:?}"
+    rm -f "${LOADED:?}" "${NOCUDA:?}"
   fi
   if ! install_pkg; then load_stock; return 1; fi
   read -r -a extra <<<"$(cfg MODARGS "")"
@@ -382,12 +418,15 @@ load_rs() {
     for _ in $(seq 1 30); do [ -e "$DEV/nvidia-rs-rmapi-ctl" ] && break; sleep "${NVDRIVER_POLL:-1}"; done
     if bind_nodes --bind && healthy; then
       installed_version > "$LOADED"
+      # releases before 0.5.0 do not log it, so the expectation stands for them
+      if [ "$(printf '%s\n' 0.5.0 "$(installed_version)" | sort -V | head -n1)" = 0.5.0 ]; then no_cuda_logged > "$NOCUDA"; fi
       if command -v nvidia-ctk >/dev/null; then
         mkdir -p "$ROOT/etc/cdi"
         timeout 60 nvidia-ctk cdi generate --output="$ROOT/etc/cdi/nvidia.yaml" >/dev/null 2>&1
       fi
       say "nvdriver $(installed_version) is active."
       if fw_stale; then say "Note: the GPU firmware was prepared by another nvdriver release. Press Download and prepare to refresh it, then switch again."; fi
+      warn_no_cuda
       return 0
     fi
   fi
@@ -491,6 +530,7 @@ status() {
   echo "firmware=$(fw_present && echo yes || echo no)"
   echo "firmware_stale=$(fw_stale && echo yes || echo no)"
   gpus | sed 's/^/gpu=/'
+  no_cuda | sed 's/^/nocuda=/'
 }
 check() {
   local l
@@ -498,6 +538,7 @@ check() {
   else err "nothing is published for kernel $KREL, or GitHub is unreachable"; return 1; fi
 }
 setup() {
+  warn_no_cuda
   download || return 1
   # Do not swap files under a running nvdriver; load_rs installs the new build.
   if [ "$(active)" != nvdriver ]; then install_pkg || return 1; fi

@@ -22,6 +22,14 @@ important work stopped, and leave *Start at boot* off until you trust it.
   Some nvdriver releases extract more than earlier ones (0.5.0 does, for Maxwell and the Tesla P100).
   The settings page then asks you to press *Download and prepare* again. The old files keep working.
 
+## GPU support
+
+`nvidia-smi` working does not mean CUDA works. As of 0.5.0, nvdriver does not run CUDA on Maxwell 2
+(GTX 900) and Pascal (GTX 10, Quadro P, Tesla P) cards, so **GPU transcoding does not work on them**
+in Plex, FileFlows, Jellyfin and the like, which fail or fall back to the CPU. The settings page warns
+about these cards before you switch. After a switch it shows what the driver itself reported. Other cards
+are listed in nvdriver's [support matrix](https://github.com/nvdriver/nvdriver/blob/master/docs/GPU_SUPPORT_MATRIX.md).
+
 ## Builds
 
 **Build nvdriver** runs daily and can be started by hand under *Actions*. **Plugin** tests and

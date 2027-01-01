@@ -109,6 +109,32 @@ ok "a GPU that will not detach is reported" has "did not detach"
 ok "and unloading is then not attempted" no grep -q "^rmmod nvidia_rs$" "$R/calls"
 timeout 5 cat "$R/sys/bus/pci/drivers/nvidia_rs/unbind" > /dev/null   # release the waiting writer
 
+# GPUs on which nvdriver cannot run CUDA: expected from the device id, then taken from the driver's own log
+gpu_id() { echo "$1" > "$R/sys/bus/pci/devices/0000:10:00.0/device"; ctl status; }
+fresh
+for id in 0x13c0 0x1401 0x15f8 0x1617 0x17c8 0x1b06 0x1cb6 0x1d01; do gpu_id $id; ok "$id warns" has '^nocuda=0000:10:00.0$'; done
+for id in 0x1380 0x13ba 0x1789 0x1d81 0x1e07 0x2204; do gpu_id $id; ok "$id does not warn" no has '^nocuda='; done
+prepared
+ok "setup warns before anything is switched" has "WARNING: nvdriver cannot run CUDA on GPU 0000:10:00.0"
+ctl start
+ok "a release that does not log it keeps the warning" has "WARNING: nvdriver cannot run CUDA"
+cp "$bin/dmesg" "$tmp/dmesg"; cp -r "$tmp/www" "$tmp/www.bak"; publish 0.5.0
+stub dmesg <<'EOF'
+echo "[1.0] nvidia_rs 0000:10:00.0: Rust PCI/DMA preparation complete; runtime engines armed for first open"
+echo "[1.1] nvidia_rs 0000:10:00.0: CUDA does not run on this GPU yet: nvidia-smi can work"
+[ -e "$R/fecs-ok" ] && echo "[2.0] nvidia_rs 0000:10:00.0: Rust PCI/DMA preparation complete; runtime engines armed for first open"
+exit 0
+EOF
+prepared; gpu_id 0x1380; ctl start; ctl status
+ok "a GPU the driver reports gets the warning" has '^nocuda=0000:10:00.0$'
+ctl stop; ctl status
+ok "its report is dropped with the driver" no has '^nocuda='
+prepared; touch "$R/fecs-ok"; ctl start
+ok "no warning when the driver runs CUDA" no has "cannot run CUDA"
+ctl status
+ok "an earlier start in the log is ignored" no has '^nocuda='
+cp "$tmp/dmesg" "$bin/dmesg"; rm -rf "${tmp:?}/www"; mv "$tmp/www.bak" "$tmp/www"
+
 prepared; touch "$R/rs-broken"; ctl start
 ok "failed module load falls back to stock" mod nvidia
 prepared; touch "$R/smi-broken"; ctl start

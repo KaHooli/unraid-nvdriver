@@ -7,11 +7,12 @@ Tag="microchip"
 $nvd_name = 'unraid-nvdriver';
 $nvd = [];
 $nvd_gpus = [];
+$nvd_nocuda = [];
 $nvd_lines = [];
 exec("/usr/local/emhttp/plugins/$nvd_name/scripts/nvdriverctl status 2>/dev/null", $nvd_lines);
 foreach ($nvd_lines as $nvd_line) {
   [$nvd_k, $nvd_v] = array_pad(explode('=', $nvd_line, 2), 2, '');
-  if ($nvd_k === 'gpu') $nvd_gpus[] = $nvd_v; else $nvd[$nvd_k] = $nvd_v;
+  if ($nvd_k === 'gpu') $nvd_gpus[] = $nvd_v; elseif ($nvd_k === 'nocuda') $nvd_nocuda[] = $nvd_v; else $nvd[$nvd_k] = $nvd_v;
 }
 $nvd += ['active' => 'none', 'loaded' => '', 'staged' => '', 'kernel' => '', 'userspace' => '', 'userspace_ok' => 'no', 'firmware' => 'no', 'firmware_stale' => 'no'];
 $nvd_cfg = array_merge(
@@ -23,6 +24,14 @@ $nvd_ready = $nvd['staged'] !== '' && $nvd['firmware'] === 'yes' && $nvd['usersp
 $nvd_active = ['nvdriver' => 'nvdriver '.$nvd['loaded'], 'stock' => _('Stock NVIDIA driver')][$nvd['active']] ?? _('No NVIDIA driver loaded');
 // Kept off the page line below: Unraid's translator would pair this gettext call with a translation tag's end there.
 $nvd_firmware = $nvd['firmware'] === 'yes' ? _('Prepared') : _('Not prepared');
+$nvd_warn = _('nvdriver cannot run CUDA on this GPU yet, so GPU transcoding does not work. Containers fail or fall back to the CPU. Use the stock driver for that.');
+$nvd_gpu_html = [];
+foreach ($nvd_gpus as $nvd_g) {
+  $nvd_bad = in_array(strtok($nvd_g, ' '), $nvd_nocuda, true);
+  $nvd_gpu_html[] = $nvd_h($nvd_g).($nvd_bad ? '<br><span class="orange-text">'.$nvd_h($nvd_warn).'</span>' : '');
+}
+$nvd_switch = _('This is pre-1.0 kernel code and a fault can crash the server. Stop containers that use the GPU first.');
+if ($nvd_nocuda) $nvd_switch = implode(', ', $nvd_nocuda).': '.$nvd_warn."\n\n".$nvd_switch;
 $nvd_newer = $nvd['active'] === 'nvdriver' && $nvd['staged'] !== '' && $nvd['staged'] !== $nvd['loaded'];
 ?>
 <script>
@@ -42,7 +51,7 @@ _(Unraid kernel)_:
 : <?=$nvd_h($nvd['kernel'])?>
 
 _(GPU)_:
-: <?=$nvd_gpus ? implode('<br>', array_map($nvd_h, $nvd_gpus)) : _('None found')?>
+: <?=$nvd_gpu_html ? implode('<br>', $nvd_gpu_html) : _('None found')?>
 
 _(NVIDIA userspace)_:
 : <?if ($nvd['userspace'] === ''):?><span class="red-text">_(Missing: install the Nvidia Driver plugin first)_</span><?else:?><?=$nvd_h($nvd['userspace'])?><?if ($nvd['userspace_ok'] !== 'yes'):?> <span class="red-text">_(Not supported: choose a 580 or 620 series driver in the Nvidia Driver plugin)_</span><?endif;?><?endif;?>
@@ -57,7 +66,7 @@ _(GPU firmware)_:
 : <span class="inline-block">
     <input type="button" value="_(Check for updates)_" onclick="nvdRun('check','_(Check for updates)_')">
     <input type="button" value="_(Download and prepare)_" onclick="nvdRun('setup','_(Download and prepare)_')">
-    <input type="button" value="_(Switch to nvdriver)_"<?=$nvd_ready ? '' : ' disabled'?> onclick="nvdConfirm('start','_(Switch to nvdriver)_','_(This is pre-1.0 kernel code and a fault can crash the server. Stop containers that use the GPU first.)_')">
+    <input type="button" value="_(Switch to nvdriver)_"<?=$nvd_ready ? '' : ' disabled'?> onclick="nvdConfirm('start','_(Switch to nvdriver)_',<?=$nvd_h(json_encode($nvd_switch))?>)">
     <input type="button" value="_(Switch to stock)_"<?=$nvd['active'] === 'stock' ? ' disabled' : ''?> onclick="nvdConfirm('stop','_(Switch to stock)_','_(Stop containers that use the GPU first.)_')">
   </span>
 
